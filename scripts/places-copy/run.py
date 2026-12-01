@@ -24,8 +24,9 @@ chosen again only when the day's first scheduled run did not succeed: on
 unreachable"), every region failed, and North America kept a copy a week
 older. When the runs cannot be read, the day's regions run again.
 
-cut: once Geofabrik answers (asked again for up to 30 minutes), every
-region's outline from Geofabrik, sent as the index the server
+cut: once Geofabrik or its mirror answers (asked again for up to 30
+minutes), every region's outline from Geofabrik (or, when it does not
+answer, the copy in scripts/places-copy/polys), sent as the index the server
 reads (upload.py --index; kept as it was if any outline cannot be fetched),
 then each region in turn: downloaded (fetch.sh), cut (cut.py), uploaded and
 switched to (upload.py), its files deleted before the next. A region that
@@ -49,6 +50,13 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(HERE, 'regions.json')
 GEOFABRIK = 'https://download.geofabrik.de'
+# GWDG's mirror of download.geofabrik.de: the same paths for the extracts
+# (fetch.sh tries it first), no outlines (.poly: 404).
+MIRROR = 'https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de'
+# Every region's outline as Geofabrik published it (2026-12-01), used when
+# Geofabrik does not answer: some of GitHub's machines cannot reach it at all
+# (2026-11-29 and 12-01, "Network is unreachable" for half an hour and more).
+POLYS = os.path.join(HERE, 'polys')
 # What routes/proxy-cache-routes.js sends; some servers refuse a request without one.
 AGENT = 'VistaRush/1.0 (+https://vistarush.com)'
 NAME_RE = re.compile(r'^[a-z][a-z0-9-]{0,48}$')
@@ -217,18 +225,35 @@ def reachable(url):
         return False
 
 
-def wait_for_geofabrik(waits=(60, 120, 240, 480, 900)):
-    """Geofabrik answering, asked again after each of [waits] seconds (30
-    minutes in all): a machine without the network for a while waits for it
-    instead of failing every region in turn."""
-    url = f'{GEOFABRIK}/north-america.poly'
-    if reachable(url):
-        return True
+def wait_for_sources(waits=(60, 120, 240, 480, 900)):
+    """(Geofabrik answers, its mirror answers), asking both again after each
+    of [waits] seconds (30 minutes in all) while neither does: a machine
+    without the network for a while waits for it instead of failing every
+    region in turn. One answering is enough to go on."""
+    def ask():
+        return (reachable(f'{GEOFABRIK}/north-america.poly'),
+                reachable(f'{MIRROR}/north-america-latest.osm.pbf'))
+    answered = ask()
     for wait in waits:
-        print(f'Geofabrik does not answer: asking again in {wait // 60} min', flush=True)
+        if any(answered):
+            break
+        print(f'neither Geofabrik nor its mirror answers: asking again in {wait // 60} min', flush=True)
         time.sleep(wait)
-        if reachable(url):
-            return True
+        answered = ask()
+    return answered
+
+
+def outline(name, path, polys, geofabrik):
+    """[name]'s outline into [polys]: from Geofabrik when it answers, else
+    the repository's copy. False when neither has it."""
+    dest = os.path.join(polys, f'{name}.poly')
+    if geofabrik and fetch(f'{GEOFABRIK}/{path}.poly', dest):
+        return True
+    kept = os.path.join(POLYS, f'{name}.poly')
+    if os.path.exists(kept):
+        shutil.copyfile(kept, dest)
+        print(f'{name}: the repository\'s outline (Geofabrik did not answer)', flush=True)
+        return True
     return False
 
 
@@ -256,14 +281,17 @@ def cut(a):
     for name in a.regions:
         if name not in regions:
             sys.exit(f'{name} is not in regions.json')
-    if not wait_for_geofabrik():
-        print('::error::Geofabrik did not answer for 30 minutes: nothing was cut, every copy in use stays',
-              flush=True)
+    geofabrik, mirror = wait_for_sources()
+    if not (geofabrik or mirror):
+        print('::error::neither Geofabrik nor its mirror answered for 30 minutes: nothing was cut, '
+              'every copy in use stays', flush=True)
         sys.exit(1)
+    if not geofabrik:
+        print('::warning::Geofabrik does not answer: the repository\'s outlines and the mirror\'s extracts',
+              flush=True)
     polys = os.path.join(a.work, 'polys')
     os.makedirs(polys, exist_ok=True)
-    missing = [name for name, r in regions.items()
-               if not fetch(f'{GEOFABRIK}/{r["path"]}.poly', os.path.join(polys, f'{name}.poly'))]
+    missing = [name for name, r in regions.items() if not outline(name, r['path'], polys, geofabrik)]
     if missing:
         print(f'::warning::no outline for {", ".join(missing)}: the index stays as it was', flush=True)
     else:

@@ -6,6 +6,7 @@ import datetime
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -78,28 +79,60 @@ class NetworkWait(unittest.TestCase):
         sleeps = []
         with mock.patch.object(run, 'reachable', mock.Mock(side_effect=answers)), \
                 mock.patch.object(run.time, 'sleep', sleeps.append), redirect_stdout(io.StringIO()):
-            ok = run.wait_for_geofabrik()
-        return ok, sleeps
+            answered = run.wait_for_sources()
+        return answered, sleeps
 
-    def test_an_answer_at_once_waits_for_nothing(self):
-        self.assertEqual(self.wait([True]), (True, []))
+    def test_both_answering_at_once_waits_for_nothing(self):
+        self.assertEqual(self.wait([True, True]), ((True, True), []))
+
+    def test_the_mirror_alone_is_enough(self):
+        self.assertEqual(self.wait([False, True]), ((False, True), []))
 
     def test_an_answer_after_a_while_is_waited_for(self):
-        self.assertEqual(self.wait([False, False, True]), (True, [60, 120]))
+        # Each round asks Geofabrik, then the mirror.
+        self.assertEqual(self.wait([False, False, False, False, True, False]), ((True, False), [60, 120]))
 
     def test_no_answer_for_thirty_minutes_gives_up(self):
-        ok, sleeps = self.wait([False] * 6)
-        self.assertFalse(ok)
+        answered, sleeps = self.wait([False] * 12)
+        self.assertEqual(answered, (False, False))
         self.assertEqual(sum(sleeps), 30 * 60)
 
-    def test_cut_stops_before_anything_when_geofabrik_never_answers(self):
+    def test_cut_stops_before_anything_when_nothing_answers(self):
         args = types.SimpleNamespace(work=tempfile.mkdtemp(), regions=['north-america'])
-        with mock.patch.object(run, 'wait_for_geofabrik', return_value=False), \
+        with mock.patch.object(run, 'wait_for_sources', return_value=(False, False)), \
                 mock.patch.object(run, 'fetch') as fetch, redirect_stdout(io.StringIO()), \
                 self.assertRaises(SystemExit) as stop:
             run.cut(args)
         self.assertEqual(stop.exception.code, 1)
         fetch.assert_not_called()
+
+    def test_without_geofabrik_every_outline_comes_from_the_repository_and_the_index_goes_out(self):
+        work = tempfile.mkdtemp()
+        args = types.SimpleNamespace(work=work, regions=['north-america'])
+        steps = []
+
+        def step(*cmd):
+            steps.append(cmd)
+            raise subprocess.CalledProcessError(1, cmd)  # stop the region after its first step
+
+        with mock.patch.object(run, 'wait_for_sources', return_value=(False, True)), \
+                mock.patch.object(run, 'fetch') as fetch, mock.patch.object(run, 'step', step), \
+                redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            run.cut(args)
+        fetch.assert_not_called()  # no half-minute of tries per region against Geofabrik
+        regions = run.load_config()['regions']
+        for name in regions:
+            with open(os.path.join(work, 'polys', f'{name}.poly')) as got, \
+                    open(os.path.join(run.POLYS, f'{name}.poly')) as kept:
+                self.assertEqual(got.read(), kept.read(), name)
+        self.assertIn('--index', steps[0])  # every outline there: the index is sent
+
+    def test_the_repository_holds_an_outline_for_every_region(self):
+        for name in run.load_config()['regions']:
+            with open(os.path.join(run.POLYS, f'{name}.poly')) as f:
+                lines = [l.strip() for l in f if l.strip()]
+            self.assertFalse(lines[0].startswith('<'), f'{name}: a web page, not an outline')
+            self.assertEqual(lines[-1], 'END', name)
 
     def test_an_http_error_is_an_answer(self):
         err = run.urllib.error.HTTPError('u', 404, 'Not Found', {}, None)

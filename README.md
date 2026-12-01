@@ -8,6 +8,8 @@ waiting on a public Overpass server.
 - `scripts/places-copy/regions.json`: the regions (one Geofabrik extract each) and the day
   each is cut (0 = Sunday, UTC).
 - `scripts/places-copy/app-tags.txt`: the kinds of place, one OpenStreetMap tag per line.
+- `scripts/places-copy/polys/`: every region's outline as Geofabrik published it (2026-12-01),
+  used when Geofabrik does not answer the machine running the job.
 - `scripts/places-copy/run.py`: a day's run. Picks the regions, sends every region's
   outline, then downloads (`fetch.sh`), cuts (`cut.py`) and uploads (`upload.py`) each one.
 - `.github/workflows/places-copy.yml`: runs it every day at 09:40 UTC, or for chosen
