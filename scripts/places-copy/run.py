@@ -18,7 +18,14 @@ Other repositories' minutes are not seen by the job's token. When they
 cannot be counted, only North America is cut that day. North America is
 never left out, nor a region asked for by hand.
 
-cut: every region's outline from Geofabrik, sent as the index the server
+With --retry (the day's second schedule, 15:40 UTC) the day's regions are
+chosen again only when the day's first scheduled run did not succeed: on
+2026-11-29 the machine could not reach Geofabrik at all ("Network is
+unreachable"), every region failed, and North America kept a copy a week
+older. When the runs cannot be read, the day's regions run again.
+
+cut: once Geofabrik answers (asked again for up to 30 minutes), every
+region's outline from Geofabrik, sent as the index the server
 reads (upload.py --index; kept as it was if any outline cannot be fetched),
 then each region in turn: downloaded (fetch.sh), cut (cut.py), uploaded and
 switched to (upload.py), its files deleted before the next. A region that
@@ -36,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -127,6 +135,18 @@ def plan(a):
         today = (now.weekday() + 1) % 7  # 0 = Sunday, as cron counts
         chosen = [name for name, r in regions.items() if r['day'] == today]
         guarded = True
+        if a.retry:
+            try:
+                first = first_run_today(os.environ['GITHUB_REPOSITORY'], now, os.environ.get('GITHUB_RUN_ID'))
+            except Exception as e:
+                first = None
+                print(f'::warning::the day\'s first run could not be read ({e}): its regions run again')
+            if first is not None and first.get('conclusion') == 'success':
+                print(f'the day\'s first run ({first["id"]}) succeeded: nothing to do again')
+                chosen = []
+            elif first is not None:
+                print(f'the day\'s first run ({first["id"]}) ended {first.get("conclusion") or first.get("status")}: '
+                      'its regions again')
 
     budget = config['budget']
     if budget is None:
@@ -184,6 +204,47 @@ def fetch(url, path, tries=4):
     return False
 
 
+def reachable(url):
+    """Whether [url]'s server answers at all (an HTTP error is an answer)."""
+    try:
+        req = urllib.request.Request(url, method='HEAD', headers={'User-Agent': AGENT})
+        with urllib.request.urlopen(req, timeout=30):
+            return True
+    except urllib.error.HTTPError:
+        return True
+    except Exception as e:
+        print(f'{url}: {e}', flush=True)
+        return False
+
+
+def wait_for_geofabrik(waits=(60, 120, 240, 480, 900)):
+    """Geofabrik answering, asked again after each of [waits] seconds (30
+    minutes in all): a machine without the network for a while waits for it
+    instead of failing every region in turn."""
+    url = f'{GEOFABRIK}/north-america.poly'
+    if reachable(url):
+        return True
+    for wait in waits:
+        print(f'Geofabrik does not answer: asking again in {wait // 60} min', flush=True)
+        time.sleep(wait)
+        if reachable(url):
+            return True
+    return False
+
+
+def first_run_today(repo, now, current_id):
+    """The day's first scheduled run of this repository other than this one
+    (None when there is none), or raises when the runs cannot be read."""
+    runs = list_runs(repo, now.strftime('%Y-%m-%d'))
+    if runs is None:
+        raise RuntimeError('more than 1,000 runs today')
+    day = now.strftime('%Y-%m-%d')
+    scheduled = [r for r in runs
+                 if r.get('event') == 'schedule' and str(r.get('id')) != str(current_id)
+                 and r.get('created_at', '').startswith(day)]
+    return min(scheduled, key=lambda r: r['created_at']) if scheduled else None
+
+
 def step(*args):
     print(f'$ {" ".join(args)}', flush=True)
     subprocess.run(args, check=True)
@@ -195,6 +256,10 @@ def cut(a):
     for name in a.regions:
         if name not in regions:
             sys.exit(f'{name} is not in regions.json')
+    if not wait_for_geofabrik():
+        print('::error::Geofabrik did not answer for 30 minutes: nothing was cut, every copy in use stays',
+              flush=True)
+        sys.exit(1)
     polys = os.path.join(a.work, 'polys')
     os.makedirs(polys, exist_ok=True)
     missing = [name for name, r in regions.items()
@@ -255,6 +320,7 @@ def main():
     p = sub.add_parser('plan')
     p.add_argument('--asked', default='')
     p.add_argument('--out')
+    p.add_argument('--retry', action='store_true')
     c = sub.add_parser('cut')
     c.add_argument('work')
     c.add_argument('regions', nargs='+')

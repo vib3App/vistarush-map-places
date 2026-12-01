@@ -21,6 +21,10 @@ on:
   schedule:
     # Every day at 09:40 UTC, after Geofabrik's nightly extracts are published.
     - cron: '40 9 * * *'
+    # The day's second chance: the day's regions again, only when the 09:40
+    # run did not succeed (2026-11-29: the machine had no network for the
+    # whole run, and North America kept a copy a week older).
+    - cron: '40 15 * * *'
   workflow_dispatch:
     inputs:
       regions:
@@ -35,6 +39,8 @@ concurrency:
 permissions:
   # The keep-alive commit (the last step).
   contents: write
+  # The second chance reads how the day's first run ended.
+  actions: read
 
 jobs:
   copy:
@@ -49,7 +55,11 @@ jobs:
         id: plan
         env:
           ASKED: ${{ inputs.regions }}
-        run: python3 -I scripts/places-copy/run.py plan --asked "$ASKED" --out "$GITHUB_OUTPUT"
+          RETRY: ${{ github.event.schedule == '40 15 * * *' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$RETRY" = true ]; then retry=--retry; else retry=; fi
+          python3 -I scripts/places-copy/run.py plan --asked "$ASKED" --out "$GITHUB_OUTPUT" $retry
 
       - name: Make room on the disk
         if: steps.plan.outputs.regions != ''
